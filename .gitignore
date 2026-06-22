@@ -5,6 +5,10 @@
 .idea/
 .vscode/
 
+# Local config holding the access token — never commit (.env.example is tracked)
+.env
+!.env.example
+
 # Artifacts the scripts produce on the target server (should never be committed)
 *.log
 .tt-install.log

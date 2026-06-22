@@ -21,9 +21,20 @@
 #
 # Usage:
 #   sudo ./deploy-tokentelemetry-caddy.sh            # perform the install
+#   sudo ./deploy-tokentelemetry-caddy.sh --hermes   # also install the TokenTelemetry Hermes plugin
 #   sudo ./deploy-tokentelemetry-caddy.sh --update   # update prereqs + TokenTelemetry, rebuild, restart
 #   sudo ./deploy-tokentelemetry-caddy.sh --dry-run  # show what would happen, change nothing
+#   sudo ./deploy-tokentelemetry-caddy.sh --env-file ./my.env   # load settings from a file
 #   ./deploy-tokentelemetry-caddy.sh --help
+#
+# Settings can come from a .env file instead of inline variables. A file named
+# .env next to this script is loaded automatically; --env-file <path> selects a
+# different one. Values already present in the environment take precedence over
+# the file (so `TT_TOKEN=… sudo … --env-file x` still wins). See .env.example.
+#
+# On a server that also runs the Hermes agent, the TokenTelemetry Hermes plugin
+# (VasiHemanth/tokentelemetry-hermes-plugin) can be installed too. Pass --hermes
+# (or TT_HERMES=1) to do it non-interactively; otherwise the installer asks.
 #
 # --update reuses the existing domain/token/Caddy config (nothing in Caddy is
 # touched); it upgrades the OS prerequisites, pulls the latest TokenTelemetry
@@ -37,6 +48,9 @@
 #   TT_FRONTEND_PORT=3000   Local frontend port (default 3000).
 #   TT_BACKEND_PORT=8000    Local backend port (default 8000).
 #   TT_USER=<user>          OS user to own/run the service (default: $SUDO_USER or the invoker).
+#   TT_HERMES=1             Install the TokenTelemetry Hermes plugin (same as --hermes), no prompt.
+#
+# Any of the above may instead be set in the .env file (see .env.example).
 #
 set -euo pipefail
 
@@ -45,12 +59,17 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 DRY_RUN=0
 MODE=install   # install | update
+HERMES=0       # 1 = also install the TokenTelemetry Hermes plugin (--hermes / TT_HERMES)
+ENV_FILE=""    # path to a .env file to load (--env-file); auto-detects ./.env if empty
 # Print the leading comment block (everything between the shebang and the first
 # line of real code) as help, stripping the "# " prefix.
 usage() { awk 'NR>1 && /^[^#]/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     -u|--update)  MODE=update ;;
+    --hermes)     HERMES=1 ;;
+    --env-file)   ENV_FILE="${2:-}"; [ -n "$ENV_FILE" ] || { printf 'Error: --env-file requires a path\n' >&2; usage 1; }; shift ;;
+    --env-file=*) ENV_FILE="${1#*=}" ;;
     -n|--dry-run) DRY_RUN=1 ;;
     -h|--help)    usage 0 ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; usage 1 ;;
@@ -82,7 +101,47 @@ emit() {
   if dry; then would "write $1"; cat >/dev/null; else cat > "$1"; fi
 }
 
+# Load KEY=VALUE pairs from a .env file into the environment. This only assigns
+# simple variables (it never executes the file), and a value already present in
+# the environment is left untouched — so inline/CLI vars win over the file.
+# Supports `# comments`, blank lines, an optional `export ` prefix, and single-
+# or double-quoted values. Malformed lines and non-identifier keys are skipped.
+load_env_file() {
+  local file="$1" line key val cur loaded=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"        # strip leading whitespace
+    case "$line" in ''|'#'*) continue ;; esac
+    line="${line#export }"
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"; val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"           # trim trailing space on key
+    case "$key" in [!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;; esac
+    case "$val" in                                  # strip matching surrounding quotes
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    eval "cur=\${$key+x}"                            # already set in env? (key is validated)
+    [ -n "$cur" ] && continue
+    export "$key=$val"; loaded=$((loaded + 1))
+  done < "$file"
+  log "Loaded $loaded setting(s) from $ENV_FILE (environment overrides the file)."
+}
+
 dry && log "DRY-RUN mode: no changes will be made."
+
+# ---------------------------------------------------------------------------
+# Load a .env file before resolving any TT_* defaults. --env-file <path> picks
+# one explicitly; otherwise a .env next to this script is used if present. This
+# only populates variables (no system change), so it runs in --dry-run too.
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)"
+if [ -z "$ENV_FILE" ] && [ -f "$SCRIPT_DIR/.env" ]; then
+  ENV_FILE="$SCRIPT_DIR/.env"
+fi
+if [ -n "$ENV_FILE" ]; then
+  [ -f "$ENV_FILE" ] || die "Env file not found: $ENV_FILE"
+  load_env_file "$ENV_FILE"
+fi
 
 [ "$(id -u)" -eq 0 ] || dry || die "This script must be run as root (use sudo)."
 
@@ -188,6 +247,21 @@ log "Will expose TokenTelemetry at: https://$DOMAIN"
 # Access token. Generate a strong random one unless the operator supplied it.
 # ---------------------------------------------------------------------------
 TOKEN="${TT_TOKEN:-$(openssl rand -hex 32 2>/dev/null || head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+
+# ---------------------------------------------------------------------------
+# Decide whether to install the TokenTelemetry Hermes plugin. --hermes already
+# set HERMES=1; otherwise honour TT_HERMES, else ask (for Hermes-agent servers).
+# Resolved up front so all interactive prompts happen before the long install.
+# ---------------------------------------------------------------------------
+if [ "$HERMES" -eq 0 ]; then
+  if [ -n "${TT_HERMES:-}" ]; then
+    case "$TT_HERMES" in 1|[Yy]*|[Tt]rue) HERMES=1 ;; esac
+  else
+    read -rp "Is this system running the Hermes agent (install the TokenTelemetry Hermes plugin)? [y/N]: " ANS </dev/tty || ANS=""
+    case "$ANS" in [Yy]*) HERMES=1 ;; esac
+  fi
+fi
+[ "$HERMES" -eq 1 ] && log "Will install the TokenTelemetry Hermes plugin after TokenTelemetry is up."
 
 # ---------------------------------------------------------------------------
 # 1. Base prerequisites: python3 + pip + venv, git, curl, gnupg.
@@ -399,6 +473,23 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 9. Optionally install the TokenTelemetry Hermes plugin (Hermes-agent servers).
+#    Run as the target user via a login shell so the `hermes` binary (typically
+#    in ~/.hermes/bin) is on PATH.
+# ---------------------------------------------------------------------------
+HERMES_PLUGIN="VasiHemanth/tokentelemetry-hermes-plugin"
+if [ "$HERMES" -eq 1 ]; then
+  if dry || as_user "command -v hermes >/dev/null 2>&1"; then
+    log "Installing the TokenTelemetry Hermes plugin ($HERMES_PLUGIN)…"
+    as_user "hermes plugins install $HERMES_PLUGIN" \
+      || warn "Hermes plugin install failed — run 'hermes plugins install $HERMES_PLUGIN' manually."
+  else
+    warn "hermes not found on $TT_USER's PATH — skipping plugin install."
+    warn "Install it later with: hermes plugins install $HERMES_PLUGIN"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 cat <<EOF
@@ -426,3 +517,9 @@ cat <<EOF
         before Caddy can obtain a Let's Encrypt certificate.
 ============================================================
 EOF
+
+if [ "$HERMES" -eq 1 ]; then
+  log "Hermes plugin: $HERMES_PLUGIN $(dry && echo '(dry-run — not installed)' || echo 'install attempted — see output above')."
+fi
+
+exit 0
