@@ -1,0 +1,14 @@
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Artifacts the scripts produce on the target server (should never be committed)
+*.log
+.tt-install.log
+Caddyfile
+Caddyfile.bak.*
+*.bak
+*.bak.*
